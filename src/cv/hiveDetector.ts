@@ -58,6 +58,7 @@ interface CachedTemplateBank {
   innerIndices: Int32Array;
   ringTopIndices: Int32Array;
   ringBotIndices: Int32Array;
+  outerTopIndices: Int32Array;
   outerBotIndices: Int32Array;
   mutIndices: Int32Array;
   templates: BeeTemplate[];
@@ -109,12 +110,12 @@ function hueDist(a: number, b: number): number {
 function computeRarityPenalties(bgR: number, bgG: number, bgB: number): Record<BeeDef['rarity'], number> {
   const [hue, sat, val] = rgbToHsv(bgR, bgG, bgB);
   return {
-    Rare: Math.max(0, sat - 0.18) * 3.0 + Math.max(0, 0.62 - val) * 2.0,
+    Rare: Math.max(0, sat - 0.10) * 3.8 + Math.max(0, 0.62 - val) * 2.0,
     Epic: hueDist(hue, 53) / 30 + Math.max(0, 0.55 - sat) * 2.5 + Math.max(0, 0.78 - val) * 1.5,
     Common: hueDist(hue, 43) / 30 + Math.max(0, 0.45 - sat) * 2.0 + Math.max(0, val - 0.9) * 1.2,
     Event: hueDist(hue, 98) / 40 + Math.max(0, 0.28 - sat) * 2.5,
     Legendary: hueDist(hue, 180) / 35 + Math.max(0, 0.25 - sat) * 2.5,
-    Mythic: hueDist(hue, 260) / 45 + Math.max(0, 0.12 - sat) * 2.5,
+    Mythic: hueDist(hue, 262) / 48 + Math.max(0, 0.10 - sat) * 2.8,
   };
 }
 
@@ -122,6 +123,7 @@ function buildIndexMasks() {
   const inner: number[] = [];
   const ringTop: number[] = [];
   const ringBot: number[] = [];
+  const outerTop: number[] = [];
   const outerBot: number[] = [];
   const mut: number[] = [];
 
@@ -140,10 +142,11 @@ function buildIndexMasks() {
         if (y < CX_T) ringTop.push(idx);
         else ringBot.push(idx);
       }
-      if (inHex(1.04) && !inHex(0.84) && y >= CX_T && !inLevelZone) {
-        outerBot.push(idx);
+      if (inHex(1.00) && !inHex(0.78) && !inLevelZone) {
+        if (y < CX_T) outerTop.push(idx);
+        else outerBot.push(idx);
       }
-      if (x >= T_SZ * 0.02 && x <= T_SZ * 0.40 && y >= T_SZ * 0.42 && y <= T_SZ * 0.84) {
+      if (x >= T_SZ * 0.02 && x <= T_SZ * 0.35 && y >= T_SZ * 0.43 && y <= T_SZ * 0.85) {
         mut.push(idx);
       }
     }
@@ -153,6 +156,7 @@ function buildIndexMasks() {
     innerIndices: Int32Array.from(inner),
     ringTopIndices: Int32Array.from(ringTop),
     ringBotIndices: Int32Array.from(ringBot),
+    outerTopIndices: Int32Array.from(outerTop),
     outerBotIndices: Int32Array.from(outerBot),
     mutIndices: Int32Array.from(mut),
   };
@@ -810,45 +814,95 @@ function classifyPatch(patch: Float32Array, bank: CachedTemplateBank): SlotClass
   const margin = Math.max(0, bestScore - secondScore);
   const confidence = Math.min(0.99, Math.max(0.12, 0.44 + margin * 4.0));
 
-  // 6. Gifted glow detection (requires BOTH top & bottom bright lemon-yellow ring!)
-  const ringGlowFrac = (indices: Int32Array, rMin: number, gMin: number, bMax: number) => {
+  // 6. Gifted glow detection: neon lemon-yellow rim (hv 47..66, clearly distinct from 32..45 orange-gold bevel!).
+  // Supports bottom-up tilt (top rim bright), top-down tilt (bottom rim bright), and combo outlines (covering half).
+  const neonGlowFrac = (indices: Int32Array) => {
     let hits = 0;
     for (let i = 0; i < indices.length; i++) {
       const o3 = indices[i] * 3;
-      if (patch[o3] > rMin && patch[o3 + 1] > gMin && patch[o3 + 2] < bMax) hits++;
+      const [hv, sv, vv] = rgbToHsv(patch[o3], patch[o3 + 1], patch[o3 + 2]);
+      if (hv >= 47 && hv <= 66 && sv >= 0.42 && vv >= 0.84) hits++;
     }
     return hits / Math.max(1, indices.length);
   };
+  const inT = neonGlowFrac(bank.ringTopIndices);
+  const inB = neonGlowFrac(bank.ringBotIndices);
+  const outT = neonGlowFrac(bank.outerTopIndices);
+  const outB = neonGlowFrac(bank.outerBotIndices);
+
   let gifted = false;
   if (bestBee.rarity === 'Epic') {
-    gifted = ringGlowFrac(bank.outerBotIndices, 238, 202, 95) > 0.36;
+    // Epic bees already have a yellow face inside inHex(0.75); require neon glow spilling onto the outer bevel!
+    gifted = outT >= 0.28 || outB >= 0.55 || (outT >= 0.16 && outB >= 0.42);
   } else {
-    const tg = ringGlowFrac(bank.ringTopIndices, 235, 205, 105);
-    const bg = ringGlowFrac(bank.ringBotIndices, 235, 205, 105);
-    gifted = tg > 0.28 && bg > 0.26;
+    // Non-Epic rarities: check inner rim only (avoids false positives from an adjacent Gifted neighbor's outer bevel!)
+    gifted = Math.max(inT, inB) >= 0.30 || (inT >= 0.16 && inB >= 0.16);
   }
 
-  // 7. Mutation detection from level digit color (lower-left corner)
-  let whitePx = 0;
+  // 7. Mutation detection: inspect ONLY bright digit-core pixels directly bordered by dark black digit-outline pixels!
+  let whiteCore = 0;
+  let coloredCore = 0;
+  const digitCorePixels: [number, number, number][] = [];
+  const beeBg = INGAME_RARITY_RGB[bestBee.rarity];
+
   for (let i = 0; i < bank.mutIndices.length; i++) {
-    const o3 = bank.mutIndices[i] * 3;
-    const [, s, v] = rgbToHsv(patch[o3], patch[o3 + 1], patch[o3 + 2]);
-    if (v > 0.80 && s < 0.16) whitePx++;
+    const idx = bank.mutIndices[i];
+    const o3 = idx * 3;
+    const r = patch[o3];
+    const g = patch[o3 + 1];
+    const b = patch[o3 + 2];
+    const [, s, v] = rgbToHsv(r, g, b);
+    if (v < 0.48) continue;
+
+    // Require a dark black digit-outline pixel within 2px (rejects plain hex background / face decals!)
+    const x = idx % T_SZ;
+    const y = (idx - x) / T_SZ;
+    let hasDarkOutline = false;
+    for (let oy = -2; oy <= 2 && !hasDarkOutline; oy++) {
+      const ny = y + oy;
+      if (ny < 0 || ny >= T_SZ) continue;
+      for (let ox = -2; ox <= 2; ox++) {
+        const nx = x + ox;
+        if (nx < 0 || nx >= T_SZ) continue;
+        const no3 = (ny * T_SZ + nx) * 3;
+        const mx = Math.max(patch[no3], patch[no3 + 1], patch[no3 + 2]);
+        if (mx < 68) {
+          hasDarkOutline = true;
+          break;
+        }
+      }
+    }
+    if (!hasDarkOutline) continue;
+
+    if (s < 0.28 && v > 0.65) {
+      whiteCore++;
+    } else if (s >= 0.34) {
+      // Ignore pixels that just match the bee's own rarity background color
+      const distBg = Math.hypot(r - beeBg[0], g - beeBg[1], b - beeBg[2]);
+      if (distBg > 62) {
+        coloredCore++;
+        digitCorePixels.push([r, g, b]);
+      }
+    }
   }
+
   let mutationId = 0;
-  if (whitePx < 6) {
+  if (whiteCore < 4 && coloredCore >= 6 && coloredCore > whiteCore * 2) {
     let bestMut = 0;
     let bestCnt = 0;
     for (const mut of MUTATIONS) {
-      // Skip yellow/gold/brown mutations that collide heavily with hive bevel; users can still edit manually
+      // Skip yellow/gold/brown mutations that collide with golden hive bevel glow
       if (mut.id === 3 || mut.id === 5 || mut.id === 7) continue;
+      // Guard against bee rarity bg or face tint false positives
+      const mutVsBg = Math.hypot(mut.rgb[0] - beeBg[0], mut.rgb[1] - beeBg[1], mut.rgb[2] - beeBg[2]);
+      if (mutVsBg < 78) continue;
       let cnt = 0;
-      for (let i = 0; i < bank.mutIndices.length; i++) {
-        const o3 = bank.mutIndices[i] * 3;
-        const dist = Math.hypot(patch[o3] - mut.rgb[0], patch[o3 + 1] - mut.rgb[1], patch[o3 + 2] - mut.rgb[2]);
-        if (dist < 62) cnt++;
+      for (let k = 0; k < digitCorePixels.length; k++) {
+        const [r, g, b] = digitCorePixels[k];
+        const dist = Math.hypot(r - mut.rgb[0], g - mut.rgb[1], b - mut.rgb[2]);
+        if (dist < 64) cnt++;
       }
-      if (cnt > bestCnt && cnt >= 7) {
+      if (cnt > bestCnt && cnt >= 6) {
         bestCnt = cnt;
         bestMut = mut.id;
       }
@@ -857,6 +911,80 @@ function classifyPatch(patch: Float32Array, bank: CachedTemplateBank): SlotClass
   }
 
   return { beeId: bestBee.id, gifted, mutationId, confidence };
+}
+
+function slotInteriorScore(
+  rgbaWork: Uint8ClampedArray,
+  bevelD: Uint8Array,
+  H: readonly number[],
+  w: number,
+  h: number,
+  c: number,
+  r: number,
+): number {
+  const [gx, gy] = canonicalXY(c, r);
+  const [cx, cy] = applyHomography(H, gx, gy);
+  if (cx < 2 || cx >= w - 2 || cy < 2 || cy >= h - 2) return -2.0;
+
+  let topHits = 0;
+  let botHits = 0;
+  for (let k = 0; k < 12; k++) {
+    const ang = (k * Math.PI * 2) / 12;
+    const [bx, by] = applyHomography(H, gx + 0.92 * Math.cos(ang), gy + 0.92 * Math.sin(ang));
+    const ix = Math.round(bx);
+    const iy = Math.round(by);
+    if (ix >= 0 && ix < w && iy >= 0 && iy < h && bevelD[iy * w + ix]) {
+      if (Math.sin(ang) < 0) topHits++;
+      else botHits++;
+    }
+  }
+  const hasBevel = topHits >= 2 && botHits >= 2 && topHits + botHits >= 7;
+
+  // Sample 13 points across interior to measure bee-face texture / contrast & non-wall color
+  const offsets: readonly [number, number][] = [
+    [0, 0], [0.35, 0], [-0.35, 0], [0, 0.35], [0, -0.35],
+    [0.25, 0.25], [-0.25, 0.25], [0.25, -0.25], [-0.25, -0.25],
+    [0.5, 0], [-0.5, 0], [0, 0.5], [0, -0.5],
+  ];
+  let sumL = 0;
+  let sumL2 = 0;
+  let darkHits = 0;
+  let rarityColorHits = 0;
+  for (const [ox, oy] of offsets) {
+    const [px, py] = applyHomography(H, gx + ox, gy + oy);
+    const ix = Math.max(0, Math.min(w - 1, Math.round(px)));
+    const iy = Math.max(0, Math.min(h - 1, Math.round(py)));
+    const p4 = (iy * w + ix) * 4;
+    const rv = rgbaWork[p4];
+    const gv = rgbaWork[p4 + 1];
+    const bv = rgbaWork[p4 + 2];
+    const lum = 0.299 * rv + 0.587 * gv + 0.114 * bv;
+    sumL += lum;
+    sumL2 += lum * lum;
+    if (lum < 75) darkHits++;
+    const [hv, sv, vv] = rgbToHsv(rv, gv, bv);
+    // Non-yellow-wall distinct bee rarity interior colors (Rare white, Leg cyan, Mythic purple, Event green, Epic bright lemon)
+    if (
+      (sv < 0.18 && vv > 0.68) ||
+      (hv >= 75 && hv <= 290 && sv >= 0.16 && vv > 0.55) ||
+      (hv >= 51 && hv <= 64 && sv >= 0.85 && vv > 0.90)
+    ) {
+      rarityColorHits++;
+    }
+  }
+  const meanL = sumL / offsets.length;
+  const stdL = Math.sqrt(Math.max(0, sumL2 / offsets.length - meanL * meanL));
+
+  if (hasBevel && (stdL > 24 || darkHits >= 1 || rarityColorHits >= 4)) {
+    return 3.0; // High-confidence filled bee slot!
+  }
+  if (hasBevel) {
+    return 1.2; // Likely empty dark-olive slot
+  }
+  if (stdL < 14 && darkHits === 0) {
+    return -1.8; // Plain uniform wall! Strongly penalize shifting grid onto wall!
+  }
+  return -0.4;
 }
 
 function autoFindHiveGrid(
@@ -870,7 +998,7 @@ function autoFindHiveGrid(
   for (let i = 0; i < w * h; i++) {
     const p4 = i * 4;
     const [hv, sv, vv] = rgbToHsv(rgbaWork[p4], rgbaWork[p4 + 1], rgbaWork[p4 + 2]);
-    if (hv >= 31 && hv <= 46.8 && sv >= 0.86 && vv >= 0.25) {
+    if (hv >= 30 && hv <= 47.2 && sv >= 0.85 && vv >= 0.24) {
       bevel[i] = 1;
       bevelWithEmpty[i] = 1;
     } else if (hv >= 34 && hv <= 50 && sv >= 0.58 && vv >= 0.25 && vv <= 0.62) {
@@ -913,17 +1041,17 @@ function autoFindHiveGrid(
           dist2[(y + 1) * w2 + (x + 1)]) /
         9;
       dSmooth[y * w2 + x] = s;
-      if (s > 2.5) posVals.push(s);
+      if (s > 2.2) posVals.push(s);
     }
   }
   if (posVals.length < 20) return null;
   posVals.sort((a, b) => a - b);
   const estR2 = posVals[Math.min(posVals.length - 1, Math.floor(posVals.length * 0.98))];
-  const minPeakD = Math.max(4, estR2 * 0.52);
-  const suppRad = Math.max(6, Math.round(estR2 * 1.35));
+  // Perspective-adaptive minimum peak distance (supports 2x smaller bottom hexes on tall tilted hives!)
+  const minPeakD = Math.max(3.2, estR2 * 0.30);
 
-  // Strict 3x3 local maxima
-  const rawPeaks: { x: number; y: number; v: number }[] = [];
+  // Strict 3x3 local maxima with local radius stored
+  const rawPeaks: { x: number; y: number; r: number }[] = [];
   for (let y = 2; y < h2 - 2; y++) {
     for (let x = 2; x < w2 - 2; x++) {
       const v = dSmooth[y * w2 + x];
@@ -938,126 +1066,344 @@ function autoFindHiveGrid(
         v >= dSmooth[(y + 1) * w2 + x] &&
         v >= dSmooth[(y + 1) * w2 + (x + 1)]
       ) {
-        rawPeaks.push({ x: x * 2, y: y * 2, v: v * 2 });
+        rawPeaks.push({ x: x * 2, y: y * 2, r: v * 2 });
       }
     }
   }
-  rawPeaks.sort((a, b) => b.v - a.v);
+  rawPeaks.sort((a, b) => b.r - a.r);
 
-  const peaks: [number, number][] = [];
-  const suppSq = (suppRad * 2) * (suppRad * 2);
+  // Perspective-adaptive local NMS: kills intra-hex sub-peaks (e.g. beequip icons) while keeping adjacent hexes (~2.35*r apart)!
+  const peaks: { x: number; y: number; r: number }[] = [];
   for (const pk of rawPeaks) {
     let ok = true;
-    for (const [ox, oy] of peaks) {
-      if ((pk.x - ox) * (pk.x - ox) + (pk.y - oy) * (pk.y - oy) < suppSq) {
+    for (const op of peaks) {
+      const minDist = 1.52 * Math.max(pk.r, op.r);
+      const dx = pk.x - op.x;
+      const dy = pk.y - op.y;
+      if (dx * dx + dy * dy < minDist * minDist) {
         ok = false;
         break;
       }
     }
-    if (ok) peaks.push([pk.x, pk.y]);
+    if (ok) peaks.push(pk);
   }
-  if (peaks.length < 4) return null;
+  // Filter peaks strictly to those surrounded by honeycomb bevel evidence
+  const bevelD = dilateBinary(bevelWithEmpty, w, h, 2);
+  const cleanPeaks = peaks.filter((pk) => {
+    let hits = 0;
+    const rad = pk.r * 1.15;
+    for (let k = 0; k < 8; k++) {
+      const ang = (k * Math.PI) / 4;
+      const ix = Math.round(pk.x + Math.cos(ang) * rad);
+      const iy = Math.round(pk.y + Math.sin(ang) * rad);
+      if (ix >= 0 && ix < w && iy >= 0 && iy < h && bevelD[iy * w + ix]) hits++;
+    }
+    return hits >= 4;
+  });
+  const activePeaks = cleanPeaks.length >= 4 ? cleanPeaks : peaks;
+  if (activePeaks.length < 4) return null;
 
-  // Estimate hex lattice basis vectors (vertical vRow, right-up vRU, right-down vRD)
-  const estPitch = estR2 * 2 * 2.15;
-  const vertCands: [number, number, number][] = [];
-  const ruCands: [number, number, number][] = [];
-  const rdCands: [number, number, number][] = [];
+  // Estimate per-peak local hex neighborhood (supports up to ~25 deg camera roll + 2.5x keystone tilt!)
+  const sectorCenters = [-90, 90, -30, 30, -150, 150];
+  const angDiff = (a: number, b: number) => Math.abs((((a - b) % 360) + 540) % 360 - 180);
 
-  for (let i = 0; i < peaks.length; i++) {
-    for (let j = 0; j < peaks.length; j++) {
+  interface LocalNeighborhood {
+    idx: number;
+    score: number;
+    vRow: [number, number];
+    vCol: [number, number];
+  }
+
+  const seedCandidates: LocalNeighborhood[] = [];
+
+  for (let i = 0; i < activePeaks.length; i++) {
+    const pi = activePeaks[i];
+    const minD = Math.max(12, pi.r * 1.65);
+    const maxD = Math.max(26, pi.r * 3.55);
+
+    const secBest: ([number, number, number] | null)[] = [null, null, null, null, null, null];
+    for (let j = 0; j < activePeaks.length; j++) {
       if (i === j) continue;
-      const dx = peaks[j][0] - peaks[i][0];
-      const dy = peaks[j][1] - peaks[i][1];
+      const dx = activePeaks[j].x - pi.x;
+      const dy = activePeaks[j].y - pi.y;
       const dd = Math.hypot(dx, dy);
-      if (dd < estPitch * 0.55 || dd > estPitch * 1.75) continue;
+      if (dd < minD || dd > maxD) continue;
       const ang = (Math.atan2(dy, dx) * 180) / Math.PI;
-      if (ang > -112 && ang < -68) vertCands.push([dx, dy, dd]);
-      else if (ang > -58 && ang < -6) ruCands.push([dx, dy, dd]);
-      else if (ang > 6 && ang < 58) rdCands.push([dx, dy, dd]);
-    }
-  }
-
-  const vRow = bestModeVector(vertCands);
-  if (!vRow) return null;
-  const vRU = bestModeVector(ruCands);
-  const vRD = bestModeVector(rdCands);
-
-  let vCol: [number, number];
-  if (vRU && vRD) {
-    vCol = [0.5 * (vRU[0] + vRD[0]), 0.5 * (vRU[1] + vRD[1])];
-  } else if (vRU) {
-    vCol = [vRU[0] - 0.5 * vRow[0], vRU[1] - 0.5 * vRow[1]];
-  } else if (vRD) {
-    vCol = [vRD[0] + 0.5 * vRow[0], vRD[1] + 0.5 * vRow[1]];
-  } else {
-    vCol = [-vRow[1] * 0.866, vRow[0] * 0.866];
-  }
-
-  const tolStep = Math.hypot(vRow[0], vRow[1]) * 0.34;
-  const steps: [number, number, number, number][] = [
-    [0, 2, vRow[0], vRow[1]],
-    [0, -2, -vRow[0], -vRow[1]],
-    [1, 1, vCol[0] + 0.5 * vRow[0], vCol[1] + 0.5 * vRow[1]],
-    [1, -1, vCol[0] - 0.5 * vRow[0], vCol[1] - 0.5 * vRow[1]],
-    [-1, 1, -vCol[0] + 0.5 * vRow[0], -vCol[1] + 0.5 * vRow[1]],
-    [-1, -1, -vCol[0] - 0.5 * vRow[0], -vCol[1] - 0.5 * vRow[1]],
-  ];
-
-  // Highest-degree seed peak
-  let seedIdx = 0;
-  let bestDeg = -1;
-  for (let i = 0; i < peaks.length; i++) {
-    let deg = 0;
-    for (const [, , vx, vy] of steps) {
-      const tx = peaks[i][0] + vx;
-      const ty = peaks[i][1] + vy;
-      let mn = 1e9;
-      for (let j = 0; j < peaks.length; j++) {
-        const d = Math.hypot(peaks[j][0] - tx, peaks[j][1] - ty);
-        if (d < mn) mn = d;
-      }
-      if (mn < tolStep) deg++;
-    }
-    if (deg > bestDeg) {
-      bestDeg = deg;
-      seedIdx = i;
-    }
-  }
-
-  // BFS hex-lattice propagation
-  const assigned = new Map<number, [number, number]>();
-  const usedCell = new Set<string>();
-  assigned.set(seedIdx, [0, 0]);
-  usedCell.add('0,0');
-  const q: number[] = [seedIdx];
-
-  while (q.length > 0) {
-    const cur = q.shift()!;
-    const [cc, cu] = assigned.get(cur)!;
-    for (const [dc, du, vx, vy] of steps) {
-      const nc = cc + dc;
-      const nu = cu + du;
-      const cKey = `${nc},${nu}`;
-      if (usedCell.has(cKey)) continue;
-      const tx = peaks[cur][0] + vx;
-      const ty = peaks[cur][1] + vy;
-      let bestJ = -1;
-      let bestD = tolStep;
-      for (let j = 0; j < peaks.length; j++) {
-        if (assigned.has(j)) continue;
-        const d = Math.hypot(peaks[j][0] - tx, peaks[j][1] - ty);
-        if (d < bestD) {
-          bestD = d;
-          bestJ = j;
+      for (let s = 0; s < 6; s++) {
+        if (angDiff(ang, sectorCenters[s]) < 29) {
+          if (!secBest[s] || dd < secBest[s]![2]) {
+            secBest[s] = [dx, dy, dd];
+          }
+          break;
         }
       }
-      if (bestJ >= 0) {
-        assigned.set(bestJ, [nc, nu]);
-        usedCell.add(cKey);
-        q.push(bestJ);
+    }
+
+    const foundDists = secBest.filter((v): v is [number, number, number] => v !== null).map((v) => v[2]);
+    if (foundDists.length < 3) continue;
+    foundDists.sort((a, b) => a - b);
+    const medD = foundDists[Math.floor(foundDists.length / 2)];
+    let consistent = 0;
+    for (let s = 0; s < 6; s++) {
+      if (secBest[s] && Math.abs(secBest[s]![2] - medD) <= medD * 0.28) {
+        consistent++;
+      } else {
+        secBest[s] = null;
       }
     }
+    if (consistent < 3) continue;
+
+    const upVecs: [number, number][] = [];
+    if (secBest[0]) upVecs.push([secBest[0][0], secBest[0][1]]);
+    if (secBest[1]) upVecs.push([-secBest[1][0], -secBest[1][1]]);
+    if (secBest[2] && secBest[3]) upVecs.push([secBest[2][0] - secBest[3][0], secBest[2][1] - secBest[3][1]]);
+    if (secBest[4] && secBest[5]) upVecs.push([secBest[4][0] - secBest[5][0], secBest[4][1] - secBest[5][1]]);
+    if (upVecs.length === 0) continue;
+
+    const vRow: [number, number] = [
+      upVecs.reduce((a, v) => a + v[0], 0) / upVecs.length,
+      upVecs.reduce((a, v) => a + v[1], 0) / upVecs.length,
+    ];
+
+    const colVecs: [number, number][] = [];
+    if (secBest[2]) colVecs.push([secBest[2][0] - 0.5 * vRow[0], secBest[2][1] - 0.5 * vRow[1]]);
+    if (secBest[3]) colVecs.push([secBest[3][0] + 0.5 * vRow[0], secBest[3][1] + 0.5 * vRow[1]]);
+    if (secBest[4]) colVecs.push([-secBest[4][0] + 0.5 * vRow[0], -secBest[4][1] + 0.5 * vRow[1]]);
+    if (secBest[5]) colVecs.push([-secBest[5][0] - 0.5 * vRow[0], -secBest[5][1] - 0.5 * vRow[1]]);
+    const vCol: [number, number] =
+      colVecs.length > 0
+        ? [
+            colVecs.reduce((a, v) => a + v[0], 0) / colVecs.length,
+            colVecs.reduce((a, v) => a + v[1], 0) / colVecs.length,
+          ]
+        : [-vRow[1] * 0.866, vRow[0] * 0.866];
+
+    // Check hex aspect geometry: |vCol| should be roughly 0.72..1.05 * |vRow|
+    const rLen = Math.hypot(vRow[0], vRow[1]);
+    const cLen = Math.hypot(vCol[0], vCol[1]);
+    if (rLen < 12 || cLen < rLen * 0.55 || cLen > rLen * 1.25) continue;
+
+    const sc = consistent * 10 + pi.r * 0.15;
+    seedCandidates.push({ idx: i, score: sc, vRow, vCol });
+  }
+
+  seedCandidates.sort((a, b) => b.score - a.score);
+
+  // Fallback global mode seed if needed
+  if (seedCandidates.length === 0) {
+    const estPitch = estR2 * 2 * 2.15;
+    const vertCands: [number, number, number][] = [];
+    const ruCands: [number, number, number][] = [];
+    const rdCands: [number, number, number][] = [];
+    for (let i = 0; i < activePeaks.length; i++) {
+      for (let j = 0; j < activePeaks.length; j++) {
+        if (i === j) continue;
+        const dx = activePeaks[j].x - activePeaks[i].x;
+        const dy = activePeaks[j].y - activePeaks[i].y;
+        const dd = Math.hypot(dx, dy);
+        if (dd < estPitch * 0.55 || dd > estPitch * 1.75) continue;
+        const ang = (Math.atan2(dy, dx) * 180) / Math.PI;
+        if (ang > -115 && ang < -65) vertCands.push([dx, dy, dd]);
+        else if (ang > -58 && ang < -6) ruCands.push([dx, dy, dd]);
+        else if (ang > 6 && ang < 58) rdCands.push([dx, dy, dd]);
+      }
+    }
+    const vRow = bestModeVector(vertCands);
+    if (!vRow) return null;
+    const vRU = bestModeVector(ruCands);
+    const vRD = bestModeVector(rdCands);
+    const vCol: [number, number] =
+      vRU && vRD
+        ? [0.5 * (vRU[0] + vRD[0]), 0.5 * (vRU[1] + vRD[1])]
+        : vRU
+          ? [vRU[0] - 0.5 * vRow[0], vRU[1] - 0.5 * vRow[1]]
+          : vRD
+            ? [vRD[0] + 0.5 * vRow[0], vRD[1] + 0.5 * vRow[1]]
+            : [-vRow[1] * 0.866, vRow[0] * 0.866];
+    seedCandidates.push({ idx: 0, score: 0, vRow, vCol });
+  }
+
+  // Run Perspective-Adaptive BFS from up to 10 diverse seeds and keep the richest non-degenerate lattice!
+  const relXY = (dc: number, du: number): [number, number] => [dc * 1.5, -du * (SQRT3 / 2)];
+  const stepDirs: readonly [number, number][] = [
+    [0, 2], [0, -2], [1, 1], [1, -1], [-1, 1], [-1, -1],
+  ];
+
+  const growFromSeed = (seed: LocalNeighborhood): Map<number, [number, number]> => {
+    const assigned = new Map<number, [number, number]>();
+    const usedCell = new Set<string>();
+    const localBases = new Map<number, { vRow: [number, number]; vCol: [number, number] }>();
+
+    assigned.set(seed.idx, [0, 0]);
+    usedCell.add('0,0');
+    localBases.set(seed.idx, { vRow: seed.vRow, vCol: seed.vCol });
+
+    let runningH: number[] | null = null;
+    const refitRunningH = () => {
+      if (assigned.size < 9) return;
+      let mnC = 1e9, mxC = -1e9, mnU = 1e9, mxU = -1e9;
+      const sp: [number, number][] = [];
+      const dp: [number, number][] = [];
+      for (const [idx, [dc, du]] of assigned.entries()) {
+        if (dc < mnC) mnC = dc;
+        if (dc > mxC) mxC = dc;
+        if (du < mnU) mnU = du;
+        if (du > mxU) mxU = du;
+        sp.push(relXY(dc, du));
+        dp.push([activePeaks[idx].x, activePeaks[idx].y]);
+      }
+      // Require non-degenerate 2D spread (>= 3 cols & >= 3 rows) before trusting an 8-DOF homography!
+      if (mxC - mnC < 2 || mxU - mnU < 4) return;
+      const candH = fitHomography(sp, dp);
+      if (!candH) return;
+      const errs = sp.map((p, k) => {
+        const [px, py] = applyHomography(candH, p[0], p[1]);
+        return Math.hypot(px - dp[k][0], py - dp[k][1]);
+      });
+      errs.sort((a, b) => a - b);
+      const seedLen = Math.hypot(seed.vRow[0], seed.vRow[1]);
+      if (errs[Math.floor(errs.length / 2)] < seedLen * 0.25) {
+        runningH = candH;
+      }
+    };
+
+    const q: number[] = [seed.idx];
+    const refitThresholds = new Set([10, 16, 24, 34, 44]);
+
+    while (q.length > 0) {
+      const cur = q.shift()!;
+      const [cc, cu] = assigned.get(cur)!;
+      const basis = localBases.get(cur)!;
+      const curPk = activePeaks[cur];
+
+      for (const [dc, du] of stepDirs) {
+        const nc = cc + dc;
+        const nu = cu + du;
+        const cKey = `${nc},${nu}`;
+        if (usedCell.has(cKey)) continue;
+
+        let tx: number;
+        let ty: number;
+        if (runningH) {
+          [tx, ty] = applyHomography(runningH, ...relXY(nc, nu));
+        } else {
+          const vx = dc * basis.vCol[0] + (du / 2) * basis.vRow[0];
+          const vy = dc * basis.vCol[1] + (du / 2) * basis.vRow[1];
+          tx = curPk.x + vx;
+          ty = curPk.y + vy;
+        }
+        const stepLen = Math.hypot(tx - curPk.x, ty - curPk.y);
+        const tol = Math.max(8, stepLen * 0.35);
+
+        let bestJ = -1;
+        let bestD = tol;
+        for (let j = 0; j < activePeaks.length; j++) {
+          if (assigned.has(j)) continue;
+          const d = Math.hypot(activePeaks[j].x - tx, activePeaks[j].y - ty);
+          if (d < bestD) {
+            bestD = d;
+            bestJ = j;
+          }
+        }
+
+        if (bestJ >= 0) {
+          assigned.set(bestJ, [nc, nu]);
+          usedCell.add(cKey);
+          const scaleRatio = Math.max(0.75, Math.min(1.33, activePeaks[bestJ].r / Math.max(4, curPk.r)));
+          const nextRow: [number, number] = [basis.vRow[0] * scaleRatio, basis.vRow[1] * scaleRatio];
+          const nextCol: [number, number] = [basis.vCol[0] * scaleRatio, basis.vCol[1] * scaleRatio];
+          if (dc === 0 && du === 2) {
+            nextRow[0] = 0.6 * (activePeaks[bestJ].x - curPk.x) + 0.4 * nextRow[0];
+            nextRow[1] = 0.6 * (activePeaks[bestJ].y - curPk.y) + 0.4 * nextRow[1];
+          } else if (dc === 0 && du === -2) {
+            nextRow[0] = 0.6 * (curPk.x - activePeaks[bestJ].x) + 0.4 * nextRow[0];
+            nextRow[1] = 0.6 * (curPk.y - activePeaks[bestJ].y) + 0.4 * nextRow[1];
+          }
+          localBases.set(bestJ, { vRow: nextRow, vCol: nextCol });
+          q.push(bestJ);
+
+          if (refitThresholds.has(assigned.size)) {
+            refitRunningH();
+          }
+        }
+      }
+    }
+
+    // H-Guided Global Re-Snapping (2 rounds)
+    refitRunningH();
+    if (runningH) {
+      for (let round = 0; round < 2; round++) {
+        let mnC = 1e9, mxC = -1e9, mnU = 1e9, mxU = -1e9;
+        for (const [dc, du] of assigned.values()) {
+          if (dc < mnC) mnC = dc;
+          if (dc > mxC) mxC = dc;
+          if (du < mnU) mnU = du;
+          if (du > mxU) mxU = du;
+        }
+        const nextAssigned = new Map<number, [number, number]>();
+        for (let dc = mnC - 2; dc <= mxC + 2; dc++) {
+          for (let du = mnU - 4; du <= mxU + 4; du++) {
+            if (((dc + du) % 2 + 2) % 2 !== 0) continue;
+            const [tx, ty] = applyHomography(runningH, ...relXY(dc, du));
+            if (tx < 0 || tx >= w || ty < 0 || ty >= h) continue;
+            const [txUp, tyUp] = applyHomography(runningH, ...relXY(dc, du + 2));
+            const localPitch = Math.hypot(txUp - tx, tyUp - ty);
+            const tol = Math.max(7, localPitch * 0.34);
+            let bestJ = -1;
+            let bestD = tol;
+            for (let j = 0; j < activePeaks.length; j++) {
+              if (nextAssigned.has(j)) continue;
+              const d = Math.hypot(activePeaks[j].x - tx, activePeaks[j].y - ty);
+              if (d < bestD) {
+                bestD = d;
+                bestJ = j;
+              }
+            }
+            if (bestJ >= 0) {
+              nextAssigned.set(bestJ, [dc, du]);
+            }
+          }
+        }
+        if (nextAssigned.size >= assigned.size) {
+          assigned.clear();
+          for (const [k, v] of nextAssigned.entries()) assigned.set(k, v);
+          refitRunningH();
+        }
+      }
+    }
+
+    return assigned;
+  };
+
+  // Evaluate up to 10 diverse seeds and pick the lattice spanning the most cells (capped to 5-col window)
+  let assigned = new Map<number, [number, number]>();
+  let bestLatticeScore = -1;
+  const maxSeeds = Math.min(10, seedCandidates.length);
+  for (let si = 0; si < maxSeeds; si++) {
+    const cand = growFromSeed(seedCandidates[si]);
+    // Score by max cells within any 5-column window (preferring full 5-column span!)
+    const colCounts = new Map<number, number>();
+    for (const [dc] of cand.values()) colCounts.set(dc, (colCounts.get(dc) || 0) + 1);
+    let bestWin = 0;
+    let bestCols = 0;
+    for (const c0 of colCounts.keys()) {
+      let sum = 0;
+      let cols = 0;
+      for (let dc = c0; dc <= c0 + 4; dc++) {
+        const cnt = colCounts.get(dc) || 0;
+        if (cnt > 0) { sum += cnt; cols++; }
+      }
+      if (sum + cols * 2 > bestWin + bestCols * 2) {
+        bestWin = sum;
+        bestCols = cols;
+      }
+    }
+    const sc = bestWin * 3 + bestCols * 5;
+    if (sc > bestLatticeScore) {
+      bestLatticeScore = sc;
+      assigned = cand;
+    }
+    if (bestWin >= Math.min(48, activePeaks.length - 1) && bestCols === 5) break;
   }
 
   const allCells = Array.from(assigned.values());
@@ -1068,9 +1414,7 @@ function autoFindHiveGrid(
     if (dc > maxDc) maxDc = dc;
   }
 
-  const bevelD = dilateBinary(bevelWithEmpty, w, h, 2);
-
-  // Align 5-column BSS window & bottom row with exact odd-lower / even-higher parity
+  // Align 5-column BSS window & bottom row using bee-interior evidence + wall penalty + exact parity!
   let bestAlign: { cStart: number; shiftU: number; H: number[]; maxR: number } | null = null;
   let bestAlignScore = -1e9;
 
@@ -1096,76 +1440,71 @@ function autoFindHiveGrid(
     }
     if (minOdd > 1e8 || minEven > 1e8) continue;
 
-    const candShifts = new Set<number>([2 - minOdd]);
-    if (minEven < minOdd) candShifts.add(3 - minEven);
+    // Exhaustively test vertical shifts around bottom & top peaks (step 2 preserves hex parity)
+    const candShifts = new Set<number>();
+    for (let k = -3; k <= 3; k++) {
+      candShifts.add(2 - minOdd + k * 2);
+      candShifts.add(3 - minEven + k * 2);
+    }
+    candShifts.add(21 - maxEven);
+    candShifts.add(20 - maxOdd);
 
     for (const su of candShifts) {
-      let minRow = 1e9;
-      let maxRow = -1e9;
-      for (const [c, du] of inWin) {
-        const rr = (du + su - (c % 2 === 0 ? 1 : 0)) / 2;
-        if (rr < minRow) minRow = rr;
-        if (rr > maxRow) maxRow = rr;
-      }
-      if (minRow < 1 || maxRow > HIVE_MAX_ROWS) continue;
-
       const srcPts: [number, number][] = [];
       const dstPts: [number, number][] = [];
+      let maxRow = 0;
+      let validCount = 0;
       for (const [idx, [dc, du]] of assigned.entries()) {
         const cc = dc - cStart + 1;
         if (cc < 1 || cc > HIVE_COLS) continue;
         const rr = (du + su - (cc % 2 === 0 ? 1 : 0)) / 2;
         if (!Number.isInteger(rr) || rr < 1 || rr > HIVE_MAX_ROWS) continue;
+        validCount++;
+        if (rr > maxRow) maxRow = rr;
         srcPts.push(canonicalXY(cc, rr));
-        dstPts.push(peaks[idx]);
+        dstPts.push([activePeaks[idx].x, activePeaks[idx].y]);
       }
+      if (validCount < 4) continue;
+
       const Ht = fitHomography(srcPts, dstPts);
       if (!Ht) continue;
 
-      let bevCells = 0;
-      const checkRows = Math.max(5, Math.round(maxRow));
+      // Score EVERY cell in 1..5 x 1..checkRows with actual bee-slot evidence (penalizing plain wall!)
+      let interiorSum = 0;
+      const checkRows = Math.max(5, Math.min(HIVE_MAX_ROWS, maxRow));
       for (let cc = 1; cc <= HIVE_COLS; cc++) {
         for (let rr = 1; rr <= checkRows; rr++) {
-          if (hasRealSlotBevel(bevelD, Ht, w, h, cc, rr)) bevCells++;
+          interiorSum += slotInteriorScore(rgbaWork, bevelD, Ht, w, h, cc, rr);
         }
       }
-      const parityBonus = (minOdd < minEven ? 6 : -4) + (maxEven >= maxOdd ? 3 : -2);
-      const sc = inWin.length * 4 + bevCells * 1.5 + parityBonus;
+      let r1Real = 0;
+      let r1OddReal = 0;
+      for (let cc = 1; cc <= HIVE_COLS; cc++) {
+        if (slotInteriorScore(rgbaWork, bevelD, Ht, w, h, cc, 1) >= 1.2) {
+          r1Real++;
+          if (cc % 2 === 1) r1OddReal++;
+        }
+      }
+      // Strongly penalize alignments where row 1 sits below the real hive (empty wall / floor)
+      const r1Penalty = r1Real < 3 || r1OddReal < 2 ? -35 : 0;
+
+      const parityBonus = (minOdd < minEven ? 8 : -5) + (maxEven >= maxOdd ? 4 : -2);
+      const sc = validCount * 4.5 + interiorSum * 1.6 + r1Real * 3.0 + r1Penalty + parityBonus;
       if (sc > bestAlignScore) {
         bestAlignScore = sc;
-        bestAlign = { cStart, shiftU: su, H: Ht, maxR: Math.round(maxRow) };
+        bestAlign = { cStart, shiftU: su, H: Ht, maxR: maxRow };
       }
     }
   }
 
   if (!bestAlign) return null;
 
-  // Check if row 0 (below tentative row 1) actually has >= 3 real bevel-supported slots
-  let { cStart, shiftU, H, maxR } = bestAlign;
-  let r0Sup = 0;
-  for (let cc = 1; cc <= HIVE_COLS; cc++) {
-    if (hasRealSlotBevel(bevelD, H, w, h, cc, 0)) r0Sup++;
-  }
-  if (r0Sup >= 3 && maxR < HIVE_MAX_ROWS) {
-    shiftU += 2;
-    const srcPts: [number, number][] = [];
-    const dstPts: [number, number][] = [];
-    for (const [idx, [dc, du]] of assigned.entries()) {
-      const cc = dc - cStart + 1;
-      if (cc < 1 || cc > HIVE_COLS) continue;
-      const rr = (du + shiftU - (cc % 2 === 0 ? 1 : 0)) / 2;
-      if (!Number.isInteger(rr) || rr < 1 || rr > HIVE_MAX_ROWS) continue;
-      srcPts.push(canonicalXY(cc, rr));
-      dstPts.push(peaks[idx]);
-    }
-    const H2 = fitHomography(srcPts, dstPts);
-    if (H2) H = H2;
-  }
+  const { H } = bestAlign;
 
   let actualRows = 5;
   for (let rr = 6; rr <= HIVE_MAX_ROWS; rr++) {
     for (let cc = 1; cc <= HIVE_COLS; cc++) {
-      if (hasRealSlotBevel(bevelD, H, w, h, cc, rr)) {
+      if (slotInteriorScore(rgbaWork, bevelD, H, w, h, cc, rr) >= 2.0) {
         actualRows = rr;
         break;
       }
@@ -1228,6 +1567,8 @@ export function detectHiveFromRgba(
   let bevelD: Uint8Array | null = null;
   let workH: number[] | null = null;
 
+  let workRgbaRef: Uint8ClampedArray | null = null;
+
   if (options?.manualCorners) {
     rows = Math.max(5, Math.min(HIVE_MAX_ROWS, Math.round(options.manualCorners.rows)));
     normH = homographyFromCorners(options.manualCorners);
@@ -1237,6 +1578,7 @@ export function detectHiveFromRgba(
       wWork === wFull && hWork === hFull
         ? fullRgba
         : resizeBilinearRgba(fullRgba, wFull, hFull, wWork, hWork);
+    workRgbaRef = workRgba;
     const found = autoFindHiveGrid(workRgba, wWork, hWork);
 
     if (found) {
@@ -1262,6 +1604,77 @@ export function detectHiveFromRgba(
     }
   }
 
+  // Determine unlocked slots using BSS column-monotonic rule:
+  // Rows 1..5 (25 starter slots) are ALWAYS unlocked; any slot in col c below an unlocked slot in col c is ALWAYS unlocked!
+  // This prevents combo outlines, blue balloons, or intense Gifted HDR bloom from punching fake LOCK holes inside the hive!
+  const unlockedMask = new Uint8Array(HIVE_COLS * HIVE_MAX_ROWS);
+  for (let c = 1; c <= HIVE_COLS; c++) {
+    let highestUnlocked = 5;
+    if (gridFound && bevelD && workH && workRgbaRef && !options?.manualCorners) {
+      for (let r = rows; r >= 6; r--) {
+        const hasBevel = hasRealSlotBevel(bevelD, workH, wWork, hWork, c, r);
+        const hasBloomOrFace =
+          !hasBevel && slotInteriorScore(workRgbaRef, bevelD, workH, wWork, hWork, c, r) >= 2.0;
+        // Also check bright neon-yellow Gifted rim on top-row slots (rejects matte yellow walls & HUD bars)
+        let hasNeonRim = false;
+        if (!hasBevel && !hasBloomOrFace) {
+          const [gx, gy] = canonicalXY(c, r);
+          let topRimHits = 0;
+          let botRimHits = 0;
+          let darkOrColor = 0;
+          for (let k = 0; k < 12; k++) {
+            const ang = (k * Math.PI * 2) / 12;
+            const [bx, by] = applyHomography(workH, gx + 0.92 * Math.cos(ang), gy + 0.92 * Math.sin(ang));
+            const ix = Math.round(bx);
+            const iy = Math.round(by);
+            if (ix >= 0 && ix < wWork && iy >= 0 && iy < hWork) {
+              const p4 = (iy * wWork + ix) * 4;
+              const [hv, sv, vv] = rgbToHsv(workRgbaRef[p4], workRgbaRef[p4 + 1], workRgbaRef[p4 + 2]);
+              if (bevelD[iy * wWork + ix] || (hv >= 44 && hv <= 66 && sv >= 0.48 && vv >= 0.88)) {
+                if (Math.sin(ang) < 0) topRimHits++;
+                else botRimHits++;
+              }
+            }
+          }
+          // Verify BOTH top & bottom rims exist AND interior is not plain wall (has bee face contrast or rarity hue)
+          const [cx, cy] = applyHomography(workH, gx, gy);
+          if (
+            topRimHits >= 2 &&
+            botRimHits >= 2 &&
+            topRimHits + botRimHits >= 7 &&
+            cx >= 2 &&
+            cx < wWork - 2 &&
+            cy >= 2 &&
+            cy < hWork - 2
+          ) {
+            for (const [ox, oy] of [[0, 0], [0.3, 0], [-0.3, 0], [0, 0.3], [0, -0.3]]) {
+              const [px, py] = applyHomography(workH, gx + ox, gy + oy);
+              const ix = Math.max(0, Math.min(wWork - 1, Math.round(px)));
+              const iy = Math.max(0, Math.min(hWork - 1, Math.round(py)));
+              const p4 = (iy * wWork + ix) * 4;
+              const rv = workRgbaRef[p4], gv = workRgbaRef[p4 + 1], bv = workRgbaRef[p4 + 2];
+              const lum = 0.299 * rv + 0.587 * gv + 0.114 * bv;
+              const [hv, sv, vv] = rgbToHsv(rv, gv, bv);
+              if (lum < 85 || (sv < 0.20 && vv > 0.68) || (hv >= 75 && hv <= 290 && sv >= 0.16 && vv > 0.50)) {
+                darkOrColor++;
+              }
+            }
+            if (darkOrColor >= 2) hasNeonRim = true;
+          }
+        }
+        if (hasBevel || hasBloomOrFace || hasNeonRim) {
+          highestUnlocked = r;
+          break;
+        }
+      }
+    } else {
+      highestUnlocked = rows;
+    }
+    for (let r = 1; r <= highestUnlocked; r++) {
+      unlockedMask[slotIndex(c, r)] = 1;
+    }
+  }
+
   const hive = createEmptyHive(0);
   const patchBuf = new Float32Array(T_SZ * T_SZ * 3);
   const lowConfidenceIndices: number[] = [];
@@ -1271,12 +1684,9 @@ export function detectHiveFromRgba(
     for (let c = 1; c <= HIVE_COLS; c++) {
       const idx = slotIndex(c, r);
 
-      if (gridFound && bevelD && workH && !options?.manualCorners) {
-        const hasBevel = hasRealSlotBevel(bevelD, workH, wWork, hWork, c, r);
-        if (!hasBevel) {
-          hive.slots[idx] = { beeId: 0, gifted: false, mutationId: 0, unlocked: r <= 5 };
-          continue;
-        }
+      if (!unlockedMask[idx]) {
+        hive.slots[idx] = { beeId: 0, gifted: false, mutationId: 0, unlocked: false };
+        continue;
       }
 
       samplePatchRGB(fullRgba, wFull, hFull, normH, c, r, patchBuf);
