@@ -2,7 +2,7 @@
   "name": "beeswarm-combo-util",
   "version": "1.0.0",
   "private": true,
-  "license": "MIT",
+  "license": "0BSD",
   "type": "module",
   "scripts": {
     "dev": "vite",
