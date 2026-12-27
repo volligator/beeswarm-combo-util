@@ -25,3 +25,11 @@ Slot-Swappers are expensive. This tool scans your hive from a screenshot, checks
 
 - Website: [bsscombo.volli.page](https://bsscombo.volli.page)
 - Hive Combos reference: [bsswiki.com/hive-combos](https://bsswiki.com/hive-combos)
+
+## License
+
+The code is released under the [MIT License](LICENSE).
+
+The project icon (`assets/icon.svg`, also used as `public/favicon.svg`) was generated with Gemini 4 Neon and is included under the same license.
+
+The bee face images in `public/bee-faces.webp` and all other Bee Swarm Simulator names and artwork belong to Onett and the Bee Swarm Simulator team. They are **not** covered by the MIT License. This is an unofficial fan-made tool and is not affiliated with or endorsed by Onett or Roblox.
